@@ -10,11 +10,68 @@ internal static class Program
         if (args.Length == 2 && args[0] == "--selftest")
             return SelfTest(args[1]);
 
+        if (args.Length >= 2 && args[0] == "--preview")
+            return Preview(args[1], openMenu: args.Contains("menu"),
+                screenIndex: args.FirstOrDefault(a => a.StartsWith("screen=")) is { } sc ? int.Parse(sc[7..]) : -1);
+
         using var mutex = new Mutex(true, "AudioRouter.SingleInstance", out bool isFirst);
         if (!isFirst) return 0;
 
         ApplicationConfiguration.Initialize();
         Application.Run(new TrayApp());
+        return 0;
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern IntPtr GetDC(IntPtr hwnd);
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern int ReleaseDC(IntPtr hwnd, IntPtr dc);
+
+    [System.Runtime.InteropServices.DllImport("gdi32.dll")]
+    private static extern bool BitBlt(IntPtr dest, int x, int y, int w, int h, IntPtr src, int sx, int sy, int rop);
+
+    /// <summary>Opens the popup, saves a screenshot of it to a PNG, and exits. For checking the design.</summary>
+    private static int Preview(string imagePath, bool openMenu, int screenIndex)
+    {
+        // Never leave an error dialog up; this must be set before any window exists.
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
+        Application.ThreadException += (_, _) => Environment.Exit(2);
+        ApplicationConfiguration.Initialize();
+        var form = new MixerForm(Settings.Load()) { StayOpen = true };
+        if (screenIndex >= 0 && screenIndex < Screen.AllScreens.Length) form.ScreenOverride = Screen.AllScreens[screenIndex];
+        form.ShowNearTray();
+
+        var timer = new System.Windows.Forms.Timer { Interval = 700 };
+        int step = 0;
+        timer.Tick += (_, _) =>
+        {
+            if (step++ == 0 && openMenu && form.FirstRow is { } row)
+            {
+                row.ShowMenu();
+                return;
+            }
+            timer.Stop();
+            var bounds = form.Bounds;
+            if (openMenu && form.FirstRow?.Menu is { Visible: true } menu)
+                bounds = Rectangle.Union(bounds, menu.Bounds);
+            bounds.Inflate(20, 20);
+            using (var bitmap = new Bitmap(bounds.Width, bounds.Height))
+            {
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    // BitBlt with CAPTUREBLT so layered (fading) windows are included.
+                    IntPtr screen = GetDC(IntPtr.Zero), dest = g.GetHdc();
+                    BitBlt(dest, 0, 0, bounds.Width, bounds.Height, screen, bounds.X, bounds.Y, 0x00CC0020 | 0x40000000);
+                    g.ReleaseHdc(dest);
+                    ReleaseDC(IntPtr.Zero, screen);
+                }
+                bitmap.Save(imagePath);
+            }
+            Application.Exit();
+        };
+        timer.Start();
+        Application.Run();
         return 0;
     }
 

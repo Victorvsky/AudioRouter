@@ -1,19 +1,29 @@
+using System.Runtime.InteropServices;
+
 namespace AudioRouter;
 
-/// <summary>The popup shown from the tray: one row per app with a device picker.</summary>
+/// <summary>The popup shown from the tray: one card per app with a device picker.</summary>
 internal sealed class MixerForm : Form
 {
-    private static readonly Color Background = Color.FromArgb(32, 32, 32);
-    private static readonly Color Border = Color.FromArgb(70, 70, 70);
-    private static readonly Color Muted = Color.FromArgb(170, 170, 170);
+    private const int ContentWidth = 470; // logical pixels
+    private const int WmDpiChanged = 0x02E0;
 
     private readonly Settings _settings;
-    private readonly TableLayoutPanel _table;
-    private readonly Label _empty;
-    private readonly System.Windows.Forms.Timer _timer;
+    private readonly FlowLayoutPanel _layout;
+    private readonly System.Windows.Forms.Timer _refreshTimer;
     private string _signature = "";
+    private bool _menuOpen;
+    private Rectangle _workArea;
 
     public DateTime LastHidden { get; private set; } = DateTime.MinValue;
+
+    /// <summary>Keeps the popup open when it loses focus (used for screenshots).</summary>
+    public bool StayOpen;
+
+    /// <summary>Opens on this screen instead of the one under the cursor (used for screenshots).</summary>
+    public Screen? ScreenOverride;
+
+    public AppRow? FirstRow => _layout.Controls.OfType<AppRow>().FirstOrDefault();
 
     public MixerForm(Settings settings)
     {
@@ -23,197 +33,167 @@ internal sealed class MixerForm : Form
         ShowInTaskbar = false;
         TopMost = true;
         StartPosition = FormStartPosition.Manual;
+        // All sizes and fonts are computed from the monitor DPI by hand, so WinForms must not rescale them too.
+        AutoScaleMode = AutoScaleMode.None;
         AutoSize = true;
         AutoSizeMode = AutoSizeMode.GrowAndShrink;
-        BackColor = Background;
-        ForeColor = Color.White;
-        Font = new Font("Segoe UI", 9.5f);
-        Padding = new Padding(16);
 
-        var layout = new FlowLayoutPanel
+        _layout = new FlowLayoutPanel
         {
             FlowDirection = FlowDirection.TopDown,
             WrapContents = false,
             AutoSize = true,
             AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            Margin = Padding.Empty,
         };
+        Controls.Add(_layout);
 
-        var title = new Label
+        _refreshTimer = new System.Windows.Forms.Timer { Interval = 2000 };
+        _refreshTimer.Tick += (_, _) => Rebuild(force: false);
+    }
+
+    private int Dpi => (int)GetDpiForWindow(Handle);
+
+    private int S(float logical) => (int)Math.Round(logical * Dpi / 96f);
+
+    protected override CreateParams CreateParams
+    {
+        get
         {
-            Text = "Audio output per app",
-            Font = new Font("Segoe UI Semibold", 11f),
-            AutoSize = true,
-            Margin = new Padding(0, 0, 0, 10),
-        };
+            var cp = base.CreateParams;
+            cp.ClassStyle |= 0x00020000;           // CS_DROPSHADOW
+            cp.ExStyle |= 0x00000080 | 0x00000008; // WS_EX_TOOLWINDOW (no Alt+Tab entry) | WS_EX_TOPMOST
+            return cp;
+        }
+    }
 
-        _table = new TableLayoutPanel
+    protected override void WndProc(ref Message m)
+    {
+        if (m.Msg == WmDpiChanged)
         {
-            ColumnCount = 3,
-            AutoSize = true,
-            AutoSizeMode = AutoSizeMode.GrowAndShrink,
-            Margin = new Padding(0),
-        };
-
-        _empty = new Label
-        {
-            Text = "No apps have audio open right now.\nStart playing something and it will appear here.",
-            ForeColor = Muted,
-            AutoSize = true,
-            Margin = new Padding(0, 4, 0, 4),
-        };
-
-        var hint = new Label
-        {
-            Text = $"{settings.Hotkey} moves the focused app to the next device.",
-            ForeColor = Muted,
-            Font = new Font("Segoe UI", 8.5f),
-            AutoSize = true,
-            Margin = new Padding(0, 12, 0, 0),
-        };
-
-        layout.Controls.AddRange([title, _table, _empty, hint]);
-        Controls.Add(layout);
-
-        _timer = new System.Windows.Forms.Timer { Interval = 2000 };
-        _timer.Tick += (_, _) => RefreshRows(force: false);
+            // Skip WinForms' own rescaling; rebuild the content for the new monitor instead.
+            BeginInvoke(() =>
+            {
+                Rebuild(force: true);
+                PlaceNearTray();
+            });
+            return;
+        }
+        base.WndProc(ref m);
     }
 
     public void ShowNearTray()
     {
-        RefreshRows(force: true);
-        Show();
+        Theme.Reload();
+        BackColor = Theme.Window;
+
+        // Move onto the target monitor first so the content is built for that monitor's DPI.
+        _workArea = (ScreenOverride ?? Screen.FromPoint(Cursor.Position)).WorkingArea;
+        Location = new Point(_workArea.Right - Width - 1, _workArea.Bottom - Height - 1);
+        Rebuild(force: true);
         PlaceNearTray();
+
+        Show();
+        Gfx.RoundWindow(Handle);
+        // Re-assert topmost on every open so the popup also shows above borderless fullscreen games.
+        SetWindowPos(Handle, new IntPtr(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010); // NOSIZE | NOMOVE | NOACTIVATE
         Activate();
-        _timer.Start();
+        _refreshTimer.Start();
     }
 
     protected override void OnDeactivate(EventArgs e)
     {
         base.OnDeactivate(e);
-        _timer.Stop();
+        if (_menuOpen || StayOpen) return;
+        HidePopup();
+    }
+
+    private void HidePopup()
+    {
+        _refreshTimer.Stop();
         LastHidden = DateTime.UtcNow;
         Hide();
+    }
+
+    private void OnMenuOpenChanged(bool open)
+    {
+        _menuOpen = open;
+        if (open) return;
+        // The menu closed: if focus went to another app meanwhile, close the popup too.
+        BeginInvoke(() =>
+        {
+            if (Visible && !StayOpen && ActiveForm != this) HidePopup();
+        });
     }
 
     protected override void OnSizeChanged(EventArgs e)
     {
         base.OnSizeChanged(e);
         if (Visible) PlaceNearTray();
-        Invalidate();
-    }
-
-    protected override void OnPaint(PaintEventArgs e)
-    {
-        base.OnPaint(e);
-        using var pen = new Pen(Border);
-        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
     }
 
     private void PlaceNearTray()
     {
-        var area = Screen.FromPoint(Cursor.Position).WorkingArea;
-        int margin = LogicalToDeviceUnits(12);
-        Location = new Point(area.Right - Width - margin, area.Bottom - Height - margin);
+        int margin = S(12);
+        Location = new Point(_workArea.Right - Width - margin, _workArea.Bottom - Height - margin);
     }
 
-    private void RefreshRows(bool force)
+    private void Rebuild(bool force)
     {
         List<AudioApp> apps;
         List<OutputDevice> devices;
+        var routes = new Dictionary<string, string>();
         try
         {
             apps = AudioCatalog.GetApps();
             devices = AudioCatalog.GetDevices();
+            foreach (var app in apps)
+            {
+                string current = "";
+                try { current = AudioPolicy.GetDevice(app.Pids[0]); } catch { }
+                routes[app.ExeName] = current;
+            }
         }
         catch
         {
             return;
         }
 
-        string signature = string.Join("|", apps.Select(a => a.ExeName)) + "//" + string.Join("|", devices.Select(d => d.Id));
-        if (!force)
-        {
-            if (signature == _signature) return;
-            if (_table.Controls.OfType<ComboBox>().Any(c => c.DroppedDown)) return;
-        }
+        int dpi = Dpi;
+        string signature = string.Join("|", apps.Select(a => a.ExeName + "=" + routes[a.ExeName]))
+                           + "//" + string.Join("|", devices.Select(d => d.Id))
+                           + "//" + Theme.Dark + dpi;
+        if (!force && (signature == _signature || _menuOpen)) return;
         _signature = signature;
 
+        int width = S(ContentWidth);
         SuspendLayout();
-        foreach (Control old in _table.Controls.Cast<Control>().ToArray())
+        foreach (Control old in _layout.Controls.Cast<Control>().ToArray())
         {
-            _table.Controls.Remove(old);
+            _layout.Controls.Remove(old);
             old.Dispose();
         }
-        _table.RowCount = 0;
 
-        int iconSize = LogicalToDeviceUnits(24);
+        // Padding only adds space on the right and bottom of an auto-sized form, so offset the content too.
+        int pad = S(16);
+        Padding = new Padding(pad);
+        _layout.Location = new Point(pad, pad - S(2));
+
+        _layout.Controls.Add(new Header(width, dpi));
         foreach (var app in apps)
         {
-            var icon = new PictureBox
-            {
-                Size = new Size(iconSize, iconSize),
-                SizeMode = PictureBoxSizeMode.Zoom,
-                Image = LoadIcon(app.Path),
-                Margin = new Padding(0, 6, 10, 6),
-                Anchor = AnchorStyles.Left,
-            };
-
-            var name = new Label
-            {
-                Text = app.DisplayName,
-                AutoSize = true,
-                AutoEllipsis = true,
-                MaximumSize = new Size(LogicalToDeviceUnits(220), 0),
-                Margin = new Padding(0, 6, 16, 6),
-                Anchor = AnchorStyles.Left,
-            };
-
-            var picker = new ComboBox
-            {
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                FlatStyle = FlatStyle.Flat,
-                BackColor = Color.FromArgb(48, 48, 48),
-                ForeColor = Color.White,
-                Width = LogicalToDeviceUnits(280),
-                Margin = new Padding(0, 4, 0, 4),
-                Anchor = AnchorStyles.Left,
-            };
-            picker.Items.Add(new OutputDevice("", "System default"));
-            foreach (var device in devices) picker.Items.Add(device);
-
-            string current = "";
-            try { current = AudioPolicy.GetDevice(app.Pids[0]); } catch { }
-            int index = devices.FindIndex(d => string.Equals(d.Id, current, StringComparison.OrdinalIgnoreCase));
-            picker.SelectedIndex = index + 1; // 0 is "System default"
-
             string exe = app.ExeName;
-            picker.SelectionChangeCommitted += (_, _) =>
-            {
-                if (picker.SelectedItem is OutputDevice chosen)
-                    Router.Assign(_settings, exe, chosen.Id);
-            };
-
-            _table.Controls.Add(icon);
-            _table.Controls.Add(name);
-            _table.Controls.Add(picker);
+            _layout.Controls.Add(new AppRow(app, devices, routes[exe], width, dpi,
+                id => Router.Assign(_settings, exe, id), OnMenuOpenChanged));
         }
-
-        _table.Visible = apps.Count > 0;
-        _empty.Visible = apps.Count == 0;
+        if (apps.Count == 0) _layout.Controls.Add(new EmptyCard(width, dpi));
+        _layout.Controls.Add(new HotkeyHint(_settings.Hotkey, "moves the focused app to the next device", width, dpi));
         ResumeLayout(true);
     }
 
-    private static Image? LoadIcon(string? path)
-    {
-        try
-        {
-            if (path is not null)
-            {
-                using var icon = Icon.ExtractAssociatedIcon(path);
-                if (icon is not null) return icon.ToBitmap();
-            }
-        }
-        catch { }
-        return SystemIcons.Application.ToBitmap();
-    }
+    [DllImport("user32.dll")]
+    private static extern uint GetDpiForWindow(IntPtr hwnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool SetWindowPos(IntPtr hwnd, IntPtr insertAfter, int x, int y, int cx, int cy, uint flags);
 }
