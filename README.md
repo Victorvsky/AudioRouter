@@ -6,6 +6,7 @@ A small Windows tray app that sends each app's audio to the output device you ch
 
 - **Tray popup** – left-click the tray icon to see every app that has audio open, each with a device picker.
 - **Volume** – a slider and mute button per app.
+- **Stuck-app note** – if an app keeps playing on its old device (some games only pick a device at startup), its card says so.
 - **Hotkey** – `Ctrl+Alt+O` moves the focused app to the next output device.
 - **Rules** – each choice is remembered per app and re-applied when the app restarts or the device reconnects.
 - **Right-click menu** – Start with Windows, Reset all apps to system default, Exit.

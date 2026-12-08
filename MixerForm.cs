@@ -14,6 +14,7 @@ internal sealed class MixerForm : Form
     private string _signature = "";
     private bool _menuOpen;
     private Rectangle _workArea;
+    private readonly Dictionary<string, DateTime> _lastPick = new(StringComparer.OrdinalIgnoreCase);
 
     public DateTime LastHidden { get; private set; } = DateTime.MinValue;
 
@@ -22,6 +23,9 @@ internal sealed class MixerForm : Form
 
     /// <summary>Opens on this screen instead of the one under the cursor (used for screenshots).</summary>
     public Screen? ScreenOverride;
+
+    /// <summary>Shows the "still playing on" note on the first app regardless of state (used for screenshots).</summary>
+    public bool ForceNote;
 
     public AppRow? FirstRow => _layout.Controls.OfType<AppRow>().FirstOrDefault();
 
@@ -159,8 +163,22 @@ internal sealed class MixerForm : Form
             return;
         }
 
+        // An app that keeps playing on a device other than the one it is routed to has not picked up
+        // the change (games often choose their device once, at startup). Flag it on its card.
+        var notes = new Dictionary<string, string?>();
+        string defaultId = AudioCatalog.GetDefaultDeviceId();
+        foreach (var app in apps)
+        {
+            string wanted = devices.Any(d => SameId(d.Id, routes[app.ExeName])) ? routes[app.ExeName] : defaultId;
+            bool justPicked = _lastPick.TryGetValue(app.ExeName, out var at) && (DateTime.UtcNow - at).TotalSeconds < 3;
+            bool stuck = app.ActiveDeviceIds.Length > 0 && !app.ActiveDeviceIds.Any(id => SameId(id, wanted)) && !justPicked;
+            if (ForceNote && app == apps[0]) stuck = true;
+            string actual = devices.FirstOrDefault(d => app.ActiveDeviceIds.Any(id => SameId(id, d.Id)))?.Name ?? "another device";
+            notes[app.ExeName] = stuck ? $"Restart its audio to apply – still playing on {actual}" : null;
+        }
+
         int dpi = Dpi;
-        string signature = string.Join("|", apps.Select(a => a.ExeName + "=" + routes[a.ExeName]))
+        string signature = string.Join("|", apps.Select(a => a.ExeName + "=" + routes[a.ExeName] + (notes[a.ExeName] is null ? "" : "!")))
                            + "//" + string.Join("|", devices.Select(d => d.Id))
                            + "//" + Theme.Dark + dpi;
         if (!force && (signature == _signature || _menuOpen)) return;
@@ -183,13 +201,19 @@ internal sealed class MixerForm : Form
         foreach (var app in apps)
         {
             string exe = app.ExeName;
-            _layout.Controls.Add(new AppRow(app, devices, routes[exe], width, dpi,
-                id => Router.Assign(_settings, exe, id), OnMenuOpenChanged));
+            _layout.Controls.Add(new AppRow(app, devices, routes[exe], notes[exe], width, dpi,
+                id =>
+                {
+                    _lastPick[exe] = DateTime.UtcNow; // give the app a moment to move before flagging it
+                    Router.Assign(_settings, exe, id);
+                }, OnMenuOpenChanged));
         }
         if (apps.Count == 0) _layout.Controls.Add(new EmptyCard(width, dpi));
         _layout.Controls.Add(new HotkeyHint(_settings.Hotkey, "moves the focused app to the next device", width, dpi));
         ResumeLayout(true);
     }
+
+    private static bool SameId(string a, string b) => string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
 
     [DllImport("user32.dll")]
     private static extern uint GetDpiForWindow(IntPtr hwnd);

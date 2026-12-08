@@ -16,6 +16,7 @@ internal static class Theme
     public static Color Text { get; private set; }
     public static Color SubText { get; private set; }
     public static Color Accent { get; private set; }
+    public static Color Warning => Dark ? Color.FromArgb(252, 200, 80) : Color.FromArgb(157, 93, 0);
 
     private static readonly Dictionary<(FontKind, int), Font> Fonts = new();
 

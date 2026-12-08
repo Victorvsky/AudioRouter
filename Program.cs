@@ -60,7 +60,7 @@ internal static class Program
         Application.SetUnhandledExceptionMode(UnhandledExceptionMode.CatchException);
         Application.ThreadException += (_, _) => Environment.Exit(2);
         ApplicationConfiguration.Initialize();
-        var form = new MixerForm(Settings.Load()) { StayOpen = true };
+        var form = new MixerForm(Settings.Load()) { StayOpen = true, ForceNote = Environment.GetCommandLineArgs().Contains("note") };
         if (screenIndex >= 0 && screenIndex < Screen.AllScreens.Length) form.ScreenOverride = Screen.AllScreens[screenIndex];
         form.ShowNearTray();
 
@@ -125,6 +125,9 @@ internal static class Program
                 ok &= volume.SessionCount > 0;
                 report.AppendLine($"    volume {a.Volume:P0}{(a.Muted ? " (muted)" : "")}, {volume.SessionCount} session(s), write-back ok");
             }
+
+            report.AppendLine("Sessions by actual device:");
+            foreach (string line in AudioCatalog.DescribeSessions()) report.AppendLine("  " + line);
 
             int self = Environment.ProcessId;
             report.AppendLine($"Round trip on own pid {self}:");

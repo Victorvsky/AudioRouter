@@ -45,12 +45,14 @@ internal sealed class AppRow : PaintedControl
     private bool _muted;
     private bool _dragging;
     private AppVolume? _dragVolume;
+    private readonly string? _note;
 
     public ContextMenuStrip? Menu { get; private set; }
 
-    public AppRow(AudioApp app, List<OutputDevice> devices, string currentId, int width, int dpi,
+    public AppRow(AudioApp app, List<OutputDevice> devices, string currentId, string? note, int width, int dpi,
         Action<string> onPick, Action<bool> onMenuOpenChanged) : base(dpi)
     {
+        _note = note;
         _app = app;
         _devices = devices;
         _currentId = devices.Any(d => SameId(d.Id, currentId)) ? currentId : "";
@@ -58,7 +60,7 @@ internal sealed class AppRow : PaintedControl
         _onMenuOpenChanged = onMenuOpenChanged;
         _volume = app.Volume;
         _muted = app.Muted;
-        Size = new Size(width, S(96));
+        Size = new Size(width, S(96) + (note is null ? 0 : S(24)));
         Margin = new Padding(0, 0, 0, S(6));
         _icon = LoadIcon(app.Path, S(32));
     }
@@ -117,6 +119,17 @@ internal sealed class AppRow : PaintedControl
             g.DrawLines(pen, [new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2)]);
 
         PaintVolumeLine(g);
+
+        if (_note is not null)
+        {
+            // Third line: the app has not moved to the chosen device yet.
+            int y = S(102);
+            float r = S(3.5f), dotX = MuteRect.Left + MuteRect.Width / 2f;
+            using (var brush = new SolidBrush(Theme.Warning))
+                g.FillEllipse(brush, dotX - r, y - r, r * 2, r * 2);
+            TextRenderer.DrawText(g, _note, F(FontKind.Small),
+                new Rectangle(TrackLeft, y - S(10), Width - S(14) - TrackLeft, S(20)), Theme.Warning, Theme.Card, flags);
+        }
     }
 
     private void PaintVolumeLine(Graphics g)
