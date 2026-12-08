@@ -10,6 +10,8 @@
     <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
     <AssemblyName>AudioRouter</AssemblyName>
     <RootNamespace>AudioRouter</RootNamespace>
+    <ApplicationIcon>app.ico</ApplicationIcon>
+
   </PropertyGroup>
 
   <ItemGroup>

@@ -10,6 +10,28 @@ internal static class Program
         if (args.Length == 2 && args[0] == "--selftest")
             return SelfTest(args[1]);
 
+        if (args.Length == 2 && args[0] == "--make-icon")
+        {
+            // Regenerates app.ico (the exe icon) from the drawing code, plus a large PNG to look at.
+            AppIcon.WriteIco(args[1]);
+            using var large = AppIcon.Draw(256);
+            large.Save(Path.ChangeExtension(args[1], ".png"));
+            using var strip = new Bitmap(160, 48);
+            using (var g = Graphics.FromImage(strip))
+            {
+                g.Clear(Color.FromArgb(32, 32, 32));
+                int x = 4;
+                foreach (int size in new[] { 16, 24, 32, 48 })
+                {
+                    using var icon = AppIcon.Draw(size);
+                    g.DrawImageUnscaled(icon, x, (48 - size) / 2);
+                    x += size + 8;
+                }
+            }
+            strip.Save(Path.ChangeExtension(args[1], ".sizes.png"));
+            return 0;
+        }
+
         if (args.Length >= 2 && args[0] == "--preview")
             return Preview(args[1], openMenu: args.Contains("menu"),
                 screenIndex: args.FirstOrDefault(a => a.StartsWith("screen=")) is { } sc ? int.Parse(sc[7..]) : -1);
@@ -96,6 +118,12 @@ internal static class Program
             {
                 string routed = AudioPolicy.GetDevice(a.Pids[0]);
                 report.AppendLine($"  {a.DisplayName} ({a.ExeName}, pids {string.Join(",", a.Pids)}) -> {(routed == "" ? "system default" : routed)}");
+
+                // Volume: write the current value back to itself, so nothing audible changes.
+                using var volume = AppVolume.Open(a.ExeName);
+                volume.VerifyWritable();
+                ok &= volume.SessionCount > 0;
+                report.AppendLine($"    volume {a.Volume:P0}{(a.Muted ? " (muted)" : "")}, {volume.SessionCount} session(s), write-back ok");
             }
 
             int self = Environment.ProcessId;

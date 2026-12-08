@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.Drawing.Drawing2D;
 using System.Runtime.InteropServices;
 using Microsoft.Win32;
 
@@ -33,7 +32,7 @@ internal sealed class TrayApp : ApplicationContext
 
         _tray = new NotifyIcon
         {
-            Icon = CreateIcon(),
+            Icon = AppIcon.Create(SystemInformation.SmallIconSize.Width),
             Text = "Audio Router",
             ContextMenuStrip = menu,
             Visible = true,
@@ -123,24 +122,6 @@ internal sealed class TrayApp : ApplicationContext
         using var key = Registry.CurrentUser.CreateSubKey(RunKey);
         if (enabled) key.SetValue(RunValue, $"\"{Environment.ProcessPath}\"");
         else key.DeleteValue(RunValue, throwOnMissingValue: false);
-    }
-
-    private static Icon CreateIcon()
-    {
-        using var bitmap = new Bitmap(32, 32);
-        using (var g = Graphics.FromImage(bitmap))
-        {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.Clear(Color.Transparent);
-            using var brush = new SolidBrush(Color.White);
-            // Speaker body
-            g.FillPolygon(brush, [new Point(3, 12), new Point(9, 12), new Point(16, 5), new Point(16, 27), new Point(9, 20), new Point(3, 20)]);
-            // Two outgoing branches, to suggest routing
-            using var pen = new Pen(Color.White, 2.6f) { StartCap = LineCap.Round, EndCap = LineCap.Round };
-            g.DrawLine(pen, 20, 13, 28, 7);
-            g.DrawLine(pen, 20, 19, 28, 25);
-        }
-        return Icon.FromHandle(bitmap.GetHicon());
     }
 
     [DllImport("user32.dll")]

@@ -9,7 +9,7 @@ internal sealed record OutputDevice(string Id, string Name)
     public override string ToString() => Name;
 }
 
-internal sealed record AudioApp(string ExeName, string DisplayName, string? Path, int[] Pids);
+internal sealed record AudioApp(string ExeName, string DisplayName, string? Path, int[] Pids, float Volume, bool Muted);
 
 /// <summary>Lists output devices and the apps that currently have audio sessions.</summary>
 internal static class AudioCatalog
@@ -44,6 +44,8 @@ internal static class AudioCatalog
     {
         var pidsByExe = new Dictionary<string, HashSet<int>>(StringComparer.OrdinalIgnoreCase);
         var pathByExe = new Dictionary<string, string?>(StringComparer.OrdinalIgnoreCase);
+        var volumeByExe = new Dictionary<string, float>(StringComparer.OrdinalIgnoreCase);
+        var unmutedExes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int self = Environment.ProcessId;
 
         using var enumerator = new MMDeviceEnumerator();
@@ -73,6 +75,11 @@ internal static class AudioCatalog
                             set.Add(pid);
                             if (!pathByExe.ContainsKey(exe) || pathByExe[exe] is null)
                                 pathByExe[exe] = TryGetPath(process);
+
+                            // An app can have several sessions; show the loudest, and "muted" only if all are.
+                            var volume = session.SimpleAudioVolume;
+                            volumeByExe[exe] = Math.Max(volumeByExe.GetValueOrDefault(exe), volume.Volume);
+                            if (!volume.Mute) unmutedExes.Add(exe);
                         }
                         catch
                         {
@@ -88,7 +95,8 @@ internal static class AudioCatalog
         }
 
         return pidsByExe
-            .Select(kv => new AudioApp(kv.Key, GetDisplayName(kv.Key, pathByExe[kv.Key]), pathByExe[kv.Key], kv.Value.ToArray()))
+            .Select(kv => new AudioApp(kv.Key, GetDisplayName(kv.Key, pathByExe[kv.Key]), pathByExe[kv.Key], kv.Value.ToArray(),
+                volumeByExe.GetValueOrDefault(kv.Key, 1f), !unmutedExes.Contains(kv.Key)))
             .OrderBy(a => a.DisplayName, StringComparer.CurrentCultureIgnoreCase)
             .ToList();
     }
@@ -111,5 +119,77 @@ internal static class AudioCatalog
             catch { }
         }
         return exe;
+    }
+}
+
+/// <summary>Holds every audio session of one app so its volume can be changed quickly while a slider is dragged.</summary>
+internal sealed class AppVolume : IDisposable
+{
+    private readonly List<MMDevice> _devices = new();
+    private readonly List<AudioSessionControl> _sessions = new();
+
+    public static AppVolume Open(string exeName)
+    {
+        var result = new AppVolume();
+        using var enumerator = new MMDeviceEnumerator();
+        foreach (var device in enumerator.EnumerateAudioEndPoints(DataFlow.Render, DeviceState.Active))
+        {
+            result._devices.Add(device);
+            try
+            {
+                var manager = device.AudioSessionManager;
+                manager.RefreshSessions();
+                var sessions = manager.Sessions;
+                for (int i = 0; i < sessions.Count; i++)
+                {
+                    var session = sessions[i];
+                    if (session.IsSystemSoundsSession) continue;
+                    try
+                    {
+                        using var process = Process.GetProcessById((int)session.GetProcessID);
+                        if (string.Equals(process.ProcessName, exeName, StringComparison.OrdinalIgnoreCase))
+                            result._sessions.Add(session);
+                    }
+                    catch { }
+                }
+            }
+            catch { }
+        }
+        return result;
+    }
+
+    public int SessionCount => _sessions.Count;
+
+    /// <summary>Writes each session's current volume back to itself; throws if the volume call fails.</summary>
+    public void VerifyWritable()
+    {
+        foreach (var session in _sessions)
+        {
+            var volume = session.SimpleAudioVolume;
+            volume.Volume = volume.Volume;
+        }
+    }
+
+    public void SetVolume(float volume)
+    {
+        foreach (var session in _sessions)
+        {
+            try { session.SimpleAudioVolume.Volume = Math.Clamp(volume, 0f, 1f); } catch { }
+        }
+    }
+
+    public void SetMute(bool mute)
+    {
+        foreach (var session in _sessions)
+        {
+            try { session.SimpleAudioVolume.Mute = mute; } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        foreach (var device in _devices) device.Dispose();
+        _devices.Clear();
+        _sessions.Clear();
     }
 }

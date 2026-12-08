@@ -29,16 +29,22 @@ internal abstract class PaintedControl : Control
     }
 }
 
-/// <summary>One app: icon, name, and a pill button that opens the device menu.</summary>
+/// <summary>One app: icon, name, a pill button that opens the device menu, and a volume slider.</summary>
 internal sealed class AppRow : PaintedControl
 {
+    private enum Zone { None, Pill, Slider, Mute }
+
     private readonly AudioApp _app;
     private readonly List<OutputDevice> _devices;
     private readonly Action<string> _onPick;
     private readonly Action<bool> _onMenuOpenChanged;
     private readonly Image? _icon;
     private string _currentId;
-    private bool _hover;
+    private Zone _hover;
+    private float _volume;
+    private bool _muted;
+    private bool _dragging;
+    private AppVolume? _dragVolume;
 
     public ContextMenuStrip? Menu { get; private set; }
 
@@ -50,19 +56,31 @@ internal sealed class AppRow : PaintedControl
         _currentId = devices.Any(d => SameId(d.Id, currentId)) ? currentId : "";
         _onPick = onPick;
         _onMenuOpenChanged = onMenuOpenChanged;
-        Size = new Size(width, S(60));
+        _volume = app.Volume;
+        _muted = app.Muted;
+        Size = new Size(width, S(96));
         Margin = new Padding(0, 0, 0, S(6));
         _icon = LoadIcon(app.Path, S(32));
     }
+
+    // The card has two lines: the app line (60 logical px tall) and the volume line below it.
+    private int AppLineHeight => S(60);
+    private int VolumeLineY => S(73);
+    private int TextLeft => S(16) + S(32) + S(12);
 
     private Rectangle PillRect
     {
         get
         {
             int w = S(236), h = S(32);
-            return new Rectangle(Width - w - S(14), (Height - h) / 2, w, h);
+            return new Rectangle(Width - w - S(14), (AppLineHeight - h) / 2, w, h);
         }
     }
+
+    private Rectangle MuteRect => new(S(16) + S(4), VolumeLineY - S(12), S(24), S(24));
+    private int TrackLeft => TextLeft + S(2);
+    private int TrackRight => Width - S(14) - S(48);
+    private Rectangle SliderHitRect => Rectangle.FromLTRB(TrackLeft - S(10), VolumeLineY - S(13), TrackRight + S(10), VolumeLineY + S(13));
 
     private string CurrentName =>
         _currentId == "" ? "System default" : _devices.First(d => SameId(d.Id, _currentId)).Name;
@@ -73,55 +91,159 @@ internal sealed class AppRow : PaintedControl
         Gfx.FillRounded(g, new RectangleF(0.5f, 0.5f, Width - 1, Height - 1), S(8), Theme.Card, Theme.Border);
 
         if (_currentId != "")
-            Gfx.FillRounded(g, new RectangleF(S(4), S(21), S(3), Height - S(42)), S(1.5f), Theme.Accent);
+            Gfx.FillRounded(g, new RectangleF(S(4), S(19), S(3), AppLineHeight - S(38)), S(1.5f), Theme.Accent);
 
-        int iconSize = S(32);
-        var iconRect = new Rectangle(S(16), (Height - iconSize) / 2, iconSize, iconSize);
+        int iconSize = S(32), mid = AppLineHeight / 2;
+        var iconRect = new Rectangle(S(16), mid - iconSize / 2, iconSize, iconSize);
         if (_icon is not null) g.DrawImage(_icon, iconRect);
 
         var pill = PillRect;
-        int textLeft = iconRect.Right + S(12);
-        int textWidth = pill.Left - S(12) - textLeft;
+        int textWidth = pill.Left - S(12) - TextLeft;
         const TextFormatFlags flags = TextFormatFlags.Left | TextFormatFlags.VerticalCenter |
                                       TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
         TextRenderer.DrawText(g, _app.DisplayName, F(FontKind.Name),
-            new Rectangle(textLeft, Height / 2 - S(19), textWidth, S(20)), Theme.Text, Theme.Card, flags);
+            new Rectangle(TextLeft, mid - S(19), textWidth, S(20)), Theme.Text, Theme.Card, flags);
         TextRenderer.DrawText(g, _app.ExeName + ".exe", F(FontKind.Small),
-            new Rectangle(textLeft, Height / 2 + S(1), textWidth, S(17)), Theme.SubText, Theme.Card, flags);
+            new Rectangle(TextLeft, mid + S(1), textWidth, S(17)), Theme.SubText, Theme.Card, flags);
 
-        var fill = _hover ? Theme.FieldHover : Theme.Field;
+        var fill = _hover == Zone.Pill ? Theme.FieldHover : Theme.Field;
         Gfx.FillRounded(g, new RectangleF(pill.X + 0.5f, pill.Y + 0.5f, pill.Width - 1, pill.Height - 1), S(6), fill, Theme.Border);
         TextRenderer.DrawText(g, CurrentName, F(FontKind.Body),
             new Rectangle(pill.Left + S(10), pill.Top, pill.Width - S(36), pill.Height),
             _currentId == "" ? Theme.SubText : Theme.Text, fill, flags);
 
         float cx = pill.Right - S(15), cy = pill.Top + pill.Height / 2f, a = S(4);
-        using var pen = new Pen(Theme.SubText, Math.Max(1.3f, S(1.3f))) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round };
-        g.DrawLines(pen, [new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2)]);
+        using (var pen = new Pen(Theme.SubText, Math.Max(1.3f, S(1.3f))) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round })
+            g.DrawLines(pen, [new PointF(cx - a, cy - a / 2), new PointF(cx, cy + a / 2), new PointF(cx + a, cy - a / 2)]);
+
+        PaintVolumeLine(g);
     }
+
+    private void PaintVolumeLine(Graphics g)
+    {
+        int y = VolumeLineY;
+        float u = S(100) / 100f;
+
+        // Mute button: a small speaker, with waves by loudness or a cross when muted.
+        var mute = MuteRect;
+        if (_hover == Zone.Mute)
+            Gfx.FillRounded(g, new RectangleF(mute.X, mute.Y, mute.Width, mute.Height), S(4), Theme.FieldHover);
+        var glyph = _muted ? Theme.SubText : Theme.Text;
+        float sx = mute.Left + mute.Width / 2f + 1.5f * u, sy = y;
+        using (var brush = new SolidBrush(glyph))
+            g.FillPolygon(brush,
+            [
+                new PointF(sx - 8 * u, sy - 2.5f * u), new PointF(sx - 5 * u, sy - 2.5f * u), new PointF(sx - 1.5f * u, sy - 6 * u),
+                new PointF(sx - 1.5f * u, sy + 6 * u), new PointF(sx - 5 * u, sy + 2.5f * u), new PointF(sx - 8 * u, sy + 2.5f * u),
+            ]);
+        using (var pen = new Pen(glyph, Math.Max(1.3f, 1.4f * u)) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+        {
+            if (_muted || _volume <= 0.001f)
+            {
+                g.DrawLine(pen, sx + 1.5f * u, sy - 3 * u, sx + 7 * u, sy + 3 * u);
+                g.DrawLine(pen, sx + 1.5f * u, sy + 3 * u, sx + 7 * u, sy - 3 * u);
+            }
+            else
+            {
+                g.DrawArc(pen, sx - 5 * u, sy - 3.5f * u, 7 * u, 7 * u, -50, 100);
+                if (_volume > 0.5f) g.DrawArc(pen, sx - 8.5f * u, sy - 7 * u, 14 * u, 14 * u, -50, 100);
+            }
+        }
+
+        // Track, filled part and thumb.
+        int left = TrackLeft, right = TrackRight;
+        float thumbX = left + (right - left) * _volume;
+        float trackH = S(4);
+        var active = _muted ? Theme.SubText : Theme.Accent;
+        Gfx.FillRounded(g, new RectangleF(left, y - trackH / 2, right - left, trackH), trackH / 2, Theme.Dark ? Color.FromArgb(90, 90, 90) : Color.FromArgb(200, 200, 200));
+        if (thumbX - left > trackH)
+            Gfx.FillRounded(g, new RectangleF(left, y - trackH / 2, thumbX - left, trackH), trackH / 2, active);
+
+        float outer = S(9), inner = _dragging ? S(4) : _hover == Zone.Slider ? S(6) : S(5);
+        using (var brush = new SolidBrush(Theme.Dark ? Color.FromArgb(69, 69, 69) : Color.White))
+            g.FillEllipse(brush, thumbX - outer, y - outer, outer * 2, outer * 2);
+        using (var pen = new Pen(Theme.Dark ? Color.FromArgb(30, 30, 30) : Color.FromArgb(200, 200, 200)))
+            g.DrawEllipse(pen, thumbX - outer, y - outer, outer * 2, outer * 2);
+        using (var brush = new SolidBrush(active))
+            g.FillEllipse(brush, thumbX - inner, y - inner, inner * 2, inner * 2);
+
+        TextRenderer.DrawText(g, $"{(int)Math.Round(_volume * 100)}%", F(FontKind.Body),
+            new Rectangle(right + S(12), y - S(11), Width - S(14) - right - S(12), S(22)),
+            _muted ? Theme.SubText : Theme.Text, Theme.Card,
+            TextFormatFlags.Right | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding);
+    }
+
+    private Zone HitTest(Point p) =>
+        PillRect.Contains(p) ? Zone.Pill :
+        MuteRect.Contains(p) ? Zone.Mute :
+        SliderHitRect.Contains(p) ? Zone.Slider : Zone.None;
 
     protected override void OnMouseMove(MouseEventArgs e)
     {
         base.OnMouseMove(e);
-        bool hover = PillRect.Contains(e.Location);
-        if (hover == _hover) return;
-        _hover = hover;
-        Cursor = hover ? Cursors.Hand : Cursors.Default;
+        if (_dragging)
+        {
+            SetVolumeFromX(e.X);
+            return;
+        }
+        var zone = HitTest(e.Location);
+        if (zone == _hover) return;
+        _hover = zone;
+        Cursor = zone is Zone.Pill or Zone.Mute ? Cursors.Hand : Cursors.Default;
         Invalidate();
     }
 
     protected override void OnMouseLeave(EventArgs e)
     {
         base.OnMouseLeave(e);
-        if (!_hover) return;
-        _hover = false;
+        if (_hover == Zone.None) return;
+        _hover = Zone.None;
         Invalidate();
     }
 
     protected override void OnMouseDown(MouseEventArgs e)
     {
         base.OnMouseDown(e);
-        if (e.Button == MouseButtons.Left && PillRect.Contains(e.Location)) ShowMenu();
+        if (e.Button != MouseButtons.Left) return;
+        switch (HitTest(e.Location))
+        {
+            case Zone.Pill:
+                ShowMenu();
+                break;
+            case Zone.Mute:
+                _muted = !_muted;
+                using (var volume = AppVolume.Open(_app.ExeName)) volume.SetMute(_muted);
+                Invalidate();
+                break;
+            case Zone.Slider:
+                // Keep the app's audio sessions open for the whole drag so every mouse move is cheap.
+                _dragVolume = AppVolume.Open(_app.ExeName);
+                _dragging = true;
+                SetVolumeFromX(e.X);
+                break;
+        }
+    }
+
+    protected override void OnMouseUp(MouseEventArgs e)
+    {
+        base.OnMouseUp(e);
+        if (!_dragging) return;
+        _dragging = false;
+        _dragVolume?.Dispose();
+        _dragVolume = null;
+        Invalidate();
+    }
+
+    private void SetVolumeFromX(int x)
+    {
+        _volume = Math.Clamp((x - TrackLeft) / (float)(TrackRight - TrackLeft), 0f, 1f);
+        if (_muted && _volume > 0)
+        {
+            _muted = false;
+            _dragVolume?.SetMute(false);
+        }
+        _dragVolume?.SetVolume(_volume);
+        Invalidate();
     }
 
     public void ShowMenu()
@@ -176,7 +298,11 @@ internal sealed class AppRow : PaintedControl
 
     protected override void Dispose(bool disposing)
     {
-        if (disposing) _icon?.Dispose();
+        if (disposing)
+        {
+            _icon?.Dispose();
+            _dragVolume?.Dispose();
+        }
         base.Dispose(disposing);
     }
 
